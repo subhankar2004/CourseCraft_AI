@@ -75,6 +75,40 @@ def test_inaccessible_video_never_reaches_whisper() -> None:
     assert fake.calls == []
 
 
+BLOCKED = TranscriptUnavailableError("could not reach YouTube captions (IpBlocked)")
+
+
+def test_blocked_captions_use_whisper() -> None:
+    """#98: YouTube rate-limits caption downloads (IpBlocked, HTTP 429) while the audio stream,
+    served from another host, still downloads: transcribe it instead of retrying forever."""
+    fake = FakeWhisper(whisper_result("Arrays store items in order"))
+    result = StubCaptions(BLOCKED, fake).fetch(VID, spoken_language="en")
+    assert (result.source, result.fetched_with) == ("WHISPER", "whisper")
+    assert [s.text for s in result.segments] == ["Arrays store items in order"]
+    assert fake.calls == [VID]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        AudioDownloadError("HTTP Error 429"),
+        WhisperSkippedError("video is 200 min; Whisper is limited to 90 min"),
+        whisper_result("[Music]"),  # no speech
+    ],
+)
+def test_blocked_captions_stay_temporary_when_whisper_cannot_help(
+    failure: WhisperResult | Exception,
+) -> None:
+    """The captions may come back later, so the job keeps retrying (not a definitive failure)."""
+    with pytest.raises(TranscriptUnavailableError, match="IpBlocked"):
+        StubCaptions(BLOCKED, FakeWhisper(failure)).fetch(VID)
+
+
+def test_blocked_captions_without_whisper_stay_temporary() -> None:
+    with pytest.raises(TranscriptUnavailableError, match="IpBlocked"):
+        StubCaptions(BLOCKED, whisper=None).fetch(VID)
+
+
 @pytest.mark.parametrize(
     ("caption_language", "spoken", "translated_from", "uses_whisper"),
     [
