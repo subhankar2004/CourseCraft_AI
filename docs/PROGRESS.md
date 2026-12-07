@@ -2000,6 +2000,32 @@ Also: the mobile switch first had lowercase labels styled with `capitalize`, so 
 
 ---
 
+## Entry 98 — Fix: generation stuck at Transcripts when YouTube blocks captions (Issue #98, PR #99, 2026-12-08)
+
+**The bug** (reported from the admin generation page):
+
+- A job for "Data Structures and Algorithms in 15 Minutes" (`oz9cEqFynHU`) stayed at step 2 (Transcripts), 5%, showing "A service was unavailable; retrying automatically: could not reach YouTube captions (IpBlocked)".
+- **Evidence** (AI service log, then the two sources called directly from the same machine):
+  - youtube-transcript-api listed the tracks but its download failed with `IpBlocked`.
+  - yt-dlp read the video info, but the caption file itself returned **HTTP 429 Too Many Requests**.
+  - The **audio stream**, served from another host, **downloaded fine** (15.8 MB in 60 s).
+- **Cause:** YouTube rate-limits caption downloads from one IP. `TranscriptFetcher.fetch()` turned this into `TranscriptUnavailableError` (503, retry later) and never tried Whisper, which only ran when a video had _no_ captions or the wrong caption language. The retries hit the same block, and every retry kept the IP throttled.
+
+**The fix (D143):**
+
+- When the captions can't be fetched, the fetcher transcribes the audio with the Whisper fallback (#19).
+- When Whisper can't help (audio download fails, the video is longer than `WHISPER_MAX_MINUTES`, no speech, or Whisper is disabled), the original "unavailable" error is kept with Whisper's reason appended. The job retries as before, since the captions may come back; a blocked video never becomes a definitive "no transcript".
+
+**Verification:**
+
+- **Unit tests** (5 new, written first; the main one failed before the fix): blocked captions use Whisper; download failure, skipped video and music-only audio stay temporary; no Whisper stays temporary. Existing caption, mismatch and endpoint tests are unchanged and pass.
+- **The real stuck job,** retried through the admin API with the fix: the captions were still blocked, so the service logged "captions blocked; transcribing the audio with Whisper". Whisper (`base`) transcribed the 16 min 19 s video in **44 s** (language `en`, probability 1.00), and the job went Transcripts → Notes → **SUCCEEDED** in about 6.5 minutes.
+- **Full checks:** format, lint and typecheck are clean; all AI tests pass.
+
+**Also found:** PR #96 (#95's undici fix) had been merged into #94's branch 18 seconds after #94 was merged into `main`, so it never reached `main`. PR #97 brings the same commit to `main`.
+
+---
+
 ## Decision log
 
 Lightweight architecture decision records [R48]. Each one gives the context, the decision, and what follows from it.
@@ -2148,3 +2174,4 @@ Lightweight architecture decision records [R48]. Each one gives the context, the
 | D140 | 2026-10-11 | Report, don't silently fix, the 300 s undici headers timeout on `/process/lesson` (needs the `undici` dependency)                                                                                  | Long lectures fail although the AI finishes; a dependency outside SPEC §4 needs the owner's decision                                                                                                      |
 | D141 | 2026-10-11 | `POST /eval/cognitive-load`; an admin edit re-measures (best effort, clearing the value on failure)                                                                                                | The stored index always describes the notes as they are; reusable by #46                                                                                                                                  |
 | D142 | 2026-10-11 | `AiClient` uses the `undici` package's `fetch` with an `Agent` whose header/body timeouts are off (connect 10 s); per-endpoint AbortSignal timeouts decide                                         | Node's default 300 s limits cut off lessons that take longer than 5 minutes (a 374 s lesson now succeeds) [R167]                                                                                          |
+| D143 | 2026-12-08 | When YouTube blocks caption downloads (IpBlocked, HTTP 429), transcribe the audio with Whisper; if Whisper can't help, keep the retryable "unavailable" error                                      | Caption and audio downloads are served by different hosts: on the stuck job the captions returned 429 while the audio downloaded; retrying the captions only kept the IP throttled                        |

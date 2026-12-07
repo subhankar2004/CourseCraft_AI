@@ -5,8 +5,9 @@ Order of preference:
      English → the original-language captions (labelled with their real language).
   2. yt-dlp subtitle tracks (manual English, then automatic English) as WebVTT, parsed here. Used
      when the first source is blocked, fails, or finds nothing.
-  3. Whisper speech-to-text (app.ingestion.whisper, #19) when no captions exist, or when the
-     captions' language doesn't match the video's spoken language (mis-labelled auto-captions).
+  3. Whisper speech-to-text (app.ingestion.whisper, #19) when no captions exist, when the
+     captions' language doesn't match the video's spoken language (mis-labelled auto-captions),
+     or when YouTube blocks the caption downloads (IpBlocked, HTTP 429; #98).
 
 Every result is normalised to segments `{text, start, duration}` with captions noise removed.
 `NoTranscriptError`: nothing usable can be produced (definitive).
@@ -199,6 +200,8 @@ class TranscriptFetcher:
             raise
         except NoTranscriptError as no_captions:
             return self._transcribe(video_id, reason=str(no_captions))
+        except TranscriptUnavailableError as blocked:
+            return self._transcribe_blocked(video_id, blocked)
 
         if _language_mismatch(captions, spoken_language) and self.whisper is not None:
             logger.info(
@@ -219,6 +222,24 @@ class TranscriptFetcher:
                     extra={"fields": {"youtubeId": video_id, "error": str(error)}},
                 )
         return captions
+
+    def _transcribe_blocked(self, video_id: str, blocked: TranscriptUnavailableError) -> Transcript:
+        """Captions exist but YouTube refused them (IpBlocked, HTTP 429), #98.
+
+        The audio stream comes from another host and usually still downloads, so Whisper can
+        transcribe it. When Whisper can't help, the captions may come back later: the original
+        error is kept, so the job retries instead of failing for good.
+        """
+        if self.whisper is None:
+            raise blocked
+        logger.warning(
+            "captions blocked; transcribing the audio with Whisper",
+            extra={"fields": {"youtubeId": video_id, "error": str(blocked)}},
+        )
+        try:
+            return self._transcribe(video_id, reason=str(blocked))
+        except (NoTranscriptError, TranscriptUnavailableError) as error:
+            raise TranscriptUnavailableError(f"{blocked}; Whisper: {error}") from error
 
     def _transcribe(self, video_id: str, reason: str) -> Transcript:
         if self.whisper is None:
